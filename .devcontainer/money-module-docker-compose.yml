@@ -102,6 +102,11 @@ services:
       TIGERBEETLE_ADDRESS: warchest-tigerbeetle:3000
       MM_BANKING_ADDRESS: banking:6768
       MM_PORT: "6767"
+      # Code defaults (4 foreground, 2 completion) capped payments at ~1,000/s with
+      # CPU to spare. 12/8 measured ~1,900-2,100/s at 64 workers; 20/12 was slower
+      # and erratic (535-2,107/s). Total connections stay far below max_connections=100.
+      MM_DB_MAX_CONNS: "12"
+      MM_COMPLETION_DB_MAX_CONNS: "8"
       GOMEMLIMIT: 512MiB
       GOGC: "200"
     mem_limit: 768m
