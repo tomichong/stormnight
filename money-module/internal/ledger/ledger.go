@@ -58,6 +58,20 @@ func (t Transfer) Native() tb.Transfer {
 // Apply returns a definitive outcome only when the ledger has answered. A transport
 // error is uncertain: the caller must retain the prepared record and original IDs.
 func (e *Engine) Apply(op Operation) (outcome string, definitive bool, err error) {
+	return e.apply(op, false)
+}
+
+// ApplyNewPayment is only for a newly generated payment whose prepare commit was
+// acknowledged in this process and which has never been submitted. Any uncertain
+// result must be retried through Apply, including after process restart.
+func (e *Engine) ApplyNewPayment(op Operation) (outcome string, definitive bool, err error) {
+	if op.Kind != "PAYMENT" || len(op.Accounts) != 0 || len(op.Transfers) == 0 {
+		return "", false, fmt.Errorf("invalid new payment operation")
+	}
+	return e.apply(op, true)
+}
+
+func (e *Engine) apply(op Operation, freshPayment bool) (outcome string, definitive bool, err error) {
 	start := time.Now()
 	e.attempts.Add(1)
 	defer func() {
@@ -120,9 +134,13 @@ func (e *Engine) Apply(op Operation) (outcome string, definitive bool, err error
 	for i, t := range op.Transfers {
 		ids[i] = Uint(t.ID)
 	}
-	found, err := e.Client.LookupTransfers(ids)
-	if err != nil {
-		return "", false, err
+	var found []tb.Transfer
+	if !freshPayment {
+		var err error
+		found, err = e.Client.LookupTransfers(ids)
+		if err != nil {
+			return "", false, err
+		}
 	}
 	if len(found) > 0 {
 		if len(found) != len(ids) {

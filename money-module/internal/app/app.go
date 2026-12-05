@@ -112,27 +112,39 @@ func save(ctx context.Context, tx pgx.Tx, op ledger.Operation, wallets ...domain
 	if err != nil {
 		return err
 	}
-	for _, id := range wallets {
-		if _, err = tx.Exec(ctx, `INSERT INTO ledger_operation_wallets VALUES($1,$2) ON CONFLICT DO NOTHING`, op.ID, id); err != nil {
-			return err
+	if len(wallets) > 0 {
+		ids := make([]string, len(wallets))
+		for i, id := range wallets {
+			ids[i] = id.String()
 		}
+		_, err = tx.Exec(ctx, `INSERT INTO ledger_operation_wallets(operation_id,wallet_id) SELECT $1,unnest($2::uuid[]) ON CONFLICT DO NOTHING`, op.ID, ids)
 	}
-	return nil
+	return err
 }
 func (a *App) finish(op ledger.Operation, outcome string) error {
 	ctx, cancel := context.WithTimeout(a.ctx, 5*time.Second)
 	defer cancel()
-	tx, err := a.Store.Completion.Begin(ctx)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback(context.Background())
 	state := "SUCCEEDED"
 	lifecycle := "READY"
 	if outcome != "" {
 		state = "FAILED"
 		lifecycle = "FAILED"
 	}
+	// A payment has only one completion write. Autocommit preserves durable
+	// acknowledgement without explicit BEGIN/COMMIT network round trips.
+	if op.Kind == "PAYMENT" {
+		tag, err := a.Store.Completion.Exec(ctx, `UPDATE ledger_operations SET state=$2,outcome=$3,updated_at=now() WHERE id=$1`, op.ID, state, outcome)
+		if err == nil && tag.RowsAffected() != 1 {
+			return fmt.Errorf("payment completion record missing")
+		}
+		return err
+	}
+	// Provisioning still updates metadata and outcome in one transaction.
+	tx, err := a.Store.Completion.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(context.Background())
 	if op.Kind == "SOCIETY" {
 		_, err = tx.Exec(ctx, `UPDATE societies SET lifecycle=$2 WHERE id=$1`, op.SocietyID, lifecycle)
 	}
@@ -148,10 +160,13 @@ func (a *App) finish(op ledger.Operation, outcome string) error {
 	}
 	return tx.Commit(ctx)
 }
-func (a *App) complete(op ledger.Operation) error {
+func (a *App) complete(op ledger.Operation, preparedHere bool) error {
 	var outcome string
 	known := false
-	confirmed := false
+	// Only an acknowledged prepare commit in this process permits the fast path.
+	// Recovery and ambiguous commits always re-read the journal and ledger.
+	confirmed := preparedHere
+	freshPayment := preparedHere && op.Kind == "PAYMENT"
 	for {
 		if a.ctx.Err() != nil {
 			return a.ctx.Err()
@@ -186,7 +201,12 @@ func (a *App) complete(op ledger.Operation) error {
 		}
 		if !known {
 			var err error
-			outcome, known, err = a.Ledger.Apply(op)
+			if freshPayment {
+				freshPayment = false // every uncertain retry reconciles original IDs
+				outcome, known, err = a.Ledger.ApplyNewPayment(op)
+			} else {
+				outcome, known, err = a.Ledger.Apply(op)
+			}
 			if err != nil {
 				known = false
 			}
@@ -204,7 +224,7 @@ func (a *App) complete(op ledger.Operation) error {
 		}
 	}
 }
-func (a *App) submit(ctx context.Context, op ledger.Operation) error {
+func (a *App) submit(ctx context.Context, op ledger.Operation, preparedHere bool) error {
 	ch := make(chan error, 1)
 	a.workerMu.Lock()
 	if a.stopping {
@@ -214,7 +234,7 @@ func (a *App) submit(ctx context.Context, op ledger.Operation) error {
 	}
 	a.wg.Add(1)
 	a.workerMu.Unlock()
-	go func() { defer a.wg.Done(); defer func() { <-a.slots }(); ch <- a.complete(op) }()
+	go func() { defer a.wg.Done(); defer func() { <-a.slots }(); ch <- a.complete(op, preparedHere) }()
 	select {
 	case err := <-ch:
 		return err
@@ -247,7 +267,7 @@ func (a *App) Recover(ctx context.Context) error {
 		return err
 	}
 	for _, op := range ops {
-		err = a.complete(op)
+		err = a.complete(op, false)
 		if err != nil {
 			var domainError *domain.Error
 			if !errors.As(err, &domainError) {
@@ -287,9 +307,9 @@ func (a *App) CreateSociety(ctx context.Context, name string) (domain.Society, e
 		return s, err
 	}
 	// complete verifies a possibly ambiguous commit before touching the ledger.
-	_ = tx.Commit(ctx)
+	preparedHere := tx.Commit(ctx) == nil
 	owned = false
-	if err = a.submit(ctx, op); err != nil {
+	if err = a.submit(ctx, op, preparedHere); err != nil {
 		return s, err
 	}
 	s.State = "READY"
@@ -342,9 +362,9 @@ func (a *App) CreateWallet(ctx context.Context, sid, owner domain.ID, name, owne
 	if err = save(ctx, tx, op, w.ID); err != nil {
 		return w, err
 	}
-	_ = tx.Commit(ctx)
+	preparedHere := tx.Commit(ctx) == nil
 	owned = false
-	if err = a.submit(ctx, op); err != nil {
+	if err = a.submit(ctx, op, preparedHere); err != nil {
 		return w, err
 	}
 	w.State = "READY"
@@ -521,9 +541,9 @@ func (a *App) Pay(ctx context.Context, kind domain.PaymentKind, payer, payee dom
 	if err = save(ctx, tx, op, ids...); err != nil {
 		return domain.ID{}, err
 	}
-	_ = tx.Commit(ctx)
+	preparedHere := tx.Commit(ctx) == nil
 	owned = false
-	if err = a.submit(ctx, op); err != nil {
+	if err = a.submit(ctx, op, preparedHere); err != nil {
 		return domain.ID{}, err
 	}
 	return op.ID, nil

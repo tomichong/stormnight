@@ -793,3 +793,19 @@ These sources explain mechanisms; verify compatibility with the pinned software 
 - [Go PGO](https://go.dev/doc/pgo): representative profiling before compiler optimisation.
 
 The next release action is **final-image verification on the target VM**, followed by measured M8 experiments. No caching or batching experiment should hide a failing contract test.
+
+## 20. Time-boxed payment optimisation — 5 December 2026
+
+Implemented the narrow payment-path changes within the requested five-minute window:
+
+- An acknowledged prepare commit is carried into the completion worker, avoiding the redundant journal-confirmation SELECT. Ambiguous commits and startup recovery still confirm the durable journal before ledger execution.
+- Newly prepared payments use a first-submission ledger path without LookupTransfers. Only a payment known to be new in this process qualifies. After any uncertain result, retries use original-ID lookup and reconciliation; startup recovery always uses that path. Provisioning keeps its existing ledger reconciliation.
+- Payment completion uses one autocommit UPDATE instead of BEGIN/UPDATE/COMMIT. Durable acknowledgement is retained. Society and wallet provisioning still update lifecycle and operation outcome in one explicit transaction.
+- Wallet references are inserted in one statement, saving a round trip for two-wallet payments while preserving the preparation transaction and eligibility locks.
+- A focused test proves the first submission performs no lookup and a lost reply reconciles without creating a duplicate transfer.
+
+This removes three PostgreSQL command round trips and one TigerBeetle lookup from a normal root payment; two-wallet payments also save one reference-insert round trip. It does not remove either durable financial journal phase, change bank audits, alter archive rules, add a batch timer, or change runtime tuning settings. No latency improvement percentage is claimed without a controlled comparison.
+
+Verification: `go test ./...`, focused `go test -race ./internal/ledger ./internal/app`, `go vet ./...`, mandatory Docker build, live contract/overdraft/archive tests, the 8,200-transfer history test, and full container recreation with prepared/already-executed payment recovery all passed. The longer dependency-outage suite was not rerun in this five-minute window; the new lost-reply test and restart/recovery test cover the changed submission/reconciliation boundary. History caching, more complex SQL restructuring, custom batching, and further memory/pool tuning were deliberately excluded from this time box.
+
+Post-change five-second local payment smoke: 2,539 successful requests, zero errors, 505.7 requests/sec; p50 27.969 ms, p95 47.888 ms, p99 102.362 ms (16 clients, 32 wallet pairs, four societies, one-second warm-up). This is not a controlled before/after comparison: the current committed deployment/build configuration also differs from the earlier baseline. No improvement percentage or Azure latency guarantee is claimed. Changes and verification finished within the five-minute budget and remain uncommitted.

@@ -11,11 +11,13 @@ import (
 type fake struct {
 	tb.Client
 	records   map[tb.Uint128]tb.Transfer
+	lookups   int
 	calls     int
 	loseReply bool
 }
 
 func (f *fake) LookupTransfers(ids []tb.Uint128) ([]tb.Transfer, error) {
+	f.lookups++
 	var out []tb.Transfer
 	for _, id := range ids {
 		if x, ok := f.records[id]; ok {
@@ -77,6 +79,31 @@ func TestIDRoundTrip(t *testing.T) {
 		var decoded domain.ID
 		if err := decoded.UnmarshalText([]byte(text)); err != nil || decoded != id {
 			t.Fatal("SQL/text round trip failed")
+		}
+	}
+}
+
+func TestNewPaymentThenUncertainRecovery(t *testing.T) {
+	for _, loseReply := range []bool{false, true} {
+		op := Operation{Version: 1, ID: NewID(), Kind: "PAYMENT"}
+		op.Transfers = []Transfer{{ID: NewID(), Debit: NewID(), Credit: NewID(), Logical: op.ID, Amount: 7, Ledger: 1000, Code: 1, Role: 1, Society: 1}}
+		f := &fake{records: map[tb.Uint128]tb.Transfer{}, loseReply: loseReply}
+		e := Engine{Client: f}
+		code, known, err := e.ApplyNewPayment(op)
+		if f.lookups != 0 || f.calls != 1 {
+			t.Fatal("fresh submission performed redundant lookup")
+		}
+		if loseReply {
+			if known || err == nil {
+				t.Fatal("lost reply treated as definitive")
+			}
+			code, known, err = e.Apply(op)
+			if f.lookups != 1 || f.calls != 1 {
+				t.Fatal("recovery did not reconcile without resubmission")
+			}
+		}
+		if code != "" || !known || err != nil {
+			t.Fatal("payment outcome", code, known, err)
 		}
 	}
 }
