@@ -79,6 +79,10 @@ services:
     env_file: banking.runtime.env
     environment:
       GOMEMLIMIT: 256MiB
+      # Code defaults (2 connections, 16 in flight) rejected ~93% of bank requests
+      # under load with ResourceExhausted; these values removed all rejections.
+      MM_BANK_DB_MAX_CONNS: "8"
+      MM_BANK_MAX_INFLIGHT: "128"
     mem_limit: 384m
     depends_on:
       warchest-postgres-mm:
