@@ -99,7 +99,12 @@ func (m *Metrics) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{"rpc": m.RPC, "pools": stats, "app": extra, "go_heap_bytes": memory.HeapAlloc, "goroutines": goruntime.NumGoroutine(), "bucket_upper_us": []uint64{1000, 5000, 10000, 25000, 50000, 100000, 1000000}})
 }
-func (m *Metrics) Interceptor(limit int) grpc.UnaryServerInterceptor {
+func (m *Metrics) Interceptor(limit int, historyLimits ...int) grpc.UnaryServerInterceptor {
+	historyLimit := min(2, limit)
+	if len(historyLimits) > 0 {
+		historyLimit = min(historyLimits[0], limit)
+	}
+	historySlots := make(chan struct{}, historyLimit)
 	slots := make(chan struct{}, limit)
 	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, next grpc.UnaryHandler) (resp any, err error) {
 		if strings.HasPrefix(info.FullMethod, "/grpc.") {
@@ -134,6 +139,16 @@ func (m *Metrics) Interceptor(limit int) grpc.UnaryServerInterceptor {
 			s.Buckets[i]++
 			m.mu.Unlock()
 		}()
+		// Reject excess history before it occupies general request capacity.
+		// Waiting here would let queued history calls starve payments.
+		if strings.HasSuffix(info.FullMethod, "/GetAccountTransfers") || strings.HasSuffix(info.FullMethod, "/GetBudgetTransfers") || strings.HasSuffix(info.FullMethod, "/GetSocietyTransfers") {
+			select {
+			case historySlots <- struct{}{}:
+				defer func() { <-historySlots }()
+			default:
+				return nil, status.Error(codes.ResourceExhausted, "history capacity exhausted")
+			}
+		}
 		select {
 		case slots <- struct{}{}:
 			defer func() { <-slots }()
@@ -143,9 +158,9 @@ func (m *Metrics) Interceptor(limit int) grpc.UnaryServerInterceptor {
 		return next(ctx, req)
 	}
 }
-func NewServer(limit int, pools map[string]*pgxpool.Pool) (*grpc.Server, *Metrics) {
+func NewServer(limit int, pools map[string]*pgxpool.Pool, historyLimits ...int) (*grpc.Server, *Metrics) {
 	m := &Metrics{RPC: map[string]*sample{}, Pools: pools}
-	s := grpc.NewServer(grpc.UnaryInterceptor(m.Interceptor(limit)))
+	s := grpc.NewServer(grpc.UnaryInterceptor(m.Interceptor(limit, historyLimits...)))
 	return s, m
 }
 func Serve(s *grpc.Server, m *Metrics, address, diagnostics string, cleanup func(), failures ...<-chan error) error {

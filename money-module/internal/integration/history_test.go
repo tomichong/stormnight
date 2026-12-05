@@ -90,3 +90,45 @@ func TestArchiveRace(t *testing.T) {
 	_, err := c.PayAccountFromRoot(ctx, &pb.RootPaymentRequest{NonRootId: a.Id, Amount: 1})
 	code(t, err, codes.FailedPrecondition)
 }
+
+func TestHistoryCacheSeesNewPayments(t *testing.T) {
+	ctx, c, _ := setup(t)
+	s := society(t, ctx, c)
+	a := account(t, ctx, c, s)
+	b := budget(t, ctx, c, s)
+	if _, err := c.PayAccountFromRoot(ctx, &pb.RootPaymentRequest{NonRootId: a.Id, Amount: 100}); err != nil {
+		t.Fatal(err)
+	}
+	bridge, err := c.PayBudgetFromAccount(ctx, &pb.PaymentRequest{PayerId: a.Id, PayeeId: b.Id, Amount: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		h, err := c.GetAccountTransfers(ctx, &pb.TransfersRequest{Id: a.Id})
+		if err != nil || len(h.GetTransfers()) != 2 {
+			t.Fatal("warm history mismatch", err)
+		}
+		contains(t, h, bridge.TransactionId, a.Id, b.Id)
+	}
+	added, err := c.PayBudgetFromAccount(ctx, &pb.PaymentRequest{PayerId: a.Id, PayeeId: b.Id, Amount: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := c.GetSocietyTransfers(ctx, &pb.SocietyTransfersRequest{SocietyId: s.Id})
+	if err != nil || len(h.GetTransfers()) != 3 {
+		t.Fatal("cache hid new payment", err)
+	}
+	contains(t, h, added.TransactionId, a.Id, b.Id)
+	if _, err = c.ArchiveAccount(ctx, &pb.ArchiveWalletRequest{Id: a.Id}); err != nil {
+		t.Fatal(err)
+	}
+	h, err = c.GetAccountTransfers(ctx, &pb.TransfersRequest{Id: a.Id})
+	if err != nil || len(h.GetTransfers()) != 3 {
+		t.Fatal("archive changed cached history", err)
+	}
+	foreign := society(t, ctx, c)
+	h, err = c.GetSocietyTransfers(ctx, &pb.SocietyTransfersRequest{SocietyId: foreign.Id})
+	if err != nil || len(h.GetTransfers()) != 0 {
+		t.Fatal("history cache leaked society", err)
+	}
+}

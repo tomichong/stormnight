@@ -17,26 +17,31 @@ import (
 )
 
 type App struct {
-	Store       *store.Store
-	Ledger      *ledger.Engine
-	ctx         context.Context
-	cancel      context.CancelFunc
-	slots       chan struct{}
-	archive     chan struct{}
-	wg          sync.WaitGroup
-	workerMu    sync.Mutex
-	stopping    bool
-	stopOnce    sync.Once
-	cacheMu     sync.Mutex
-	routing     map[domain.ID]domain.ID // only immutable, confirmed wallet -> society mapping
-	cacheLimit  int
-	cacheHits   atomic.Uint64
-	cacheMisses atomic.Uint64
+	historyCache *historyCache
+	Store        *store.Store
+	Ledger       *ledger.Engine
+	ctx          context.Context
+	cancel       context.CancelFunc
+	slots        chan struct{}
+	archive      chan struct{}
+	wg           sync.WaitGroup
+	workerMu     sync.Mutex
+	stopping     bool
+	stopOnce     sync.Once
+	cacheMu      sync.Mutex
+	routing      map[domain.ID]domain.ID // only immutable, confirmed wallet -> society mapping
+	cacheLimit   int
+	cacheHits    atomic.Uint64
+	cacheMisses  atomic.Uint64
 }
 
-func New(st *store.Store, l *ledger.Engine, limit, cacheLimit int) *App {
+func New(st *store.Store, l *ledger.Engine, limit, cacheLimit int, historyCapacity ...int) *App {
+	historyLimit := 10000
+	if len(historyCapacity) > 0 {
+		historyLimit = historyCapacity[0]
+	}
 	ctx, cancel := context.WithCancel(context.Background())
-	return &App{Store: st, Ledger: l, ctx: ctx, cancel: cancel, slots: make(chan struct{}, limit), archive: make(chan struct{}, 1), routing: make(map[domain.ID]domain.ID), cacheLimit: cacheLimit}
+	return &App{historyCache: newHistoryCache(historyLimit), Store: st, Ledger: l, ctx: ctx, cancel: cancel, slots: make(chan struct{}, limit), archive: make(chan struct{}, 1), routing: make(map[domain.ID]domain.ID), cacheLimit: cacheLimit}
 }
 func (a *App) Stop() {
 	a.stopOnce.Do(func() {
@@ -97,7 +102,7 @@ func (a *App) Stats(ctx context.Context) any {
 	var pending int
 	var age float64
 	err := a.Store.Completion.QueryRow(ctx, `SELECT count(*),COALESCE(EXTRACT(EPOCH FROM now()-min(created_at)),0)::float8 FROM ledger_operations WHERE state='PREPARED'`).Scan(&pending, &age)
-	return map[string]any{"admitted": len(a.slots), "cache_entries": entries, "cache_hits": a.cacheHits.Load(), "cache_misses": a.cacheMisses.Load(), "ledger": a.Ledger.Stats(), "pending_operations": pending, "oldest_pending_seconds": age, "pending_query_ok": err == nil}
+	return map[string]any{"history_cache": a.historyCache.stats(), "admitted": len(a.slots), "cache_entries": entries, "cache_hits": a.cacheHits.Load(), "cache_misses": a.cacheMisses.Load(), "ledger": a.Ledger.Stats(), "pending_operations": pending, "oldest_pending_seconds": age, "pending_query_ok": err == nil}
 }
 func save(ctx context.Context, tx pgx.Tx, op ledger.Operation, wallets ...domain.ID) error {
 	b, err := json.Marshal(op)

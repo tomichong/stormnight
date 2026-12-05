@@ -809,3 +809,53 @@ This removes three PostgreSQL command round trips and one TigerBeetle lookup fro
 Verification: `go test ./...`, focused `go test -race ./internal/ledger ./internal/app`, `go vet ./...`, mandatory Docker build, live contract/overdraft/archive tests, the 8,200-transfer history test, and full container recreation with prepared/already-executed payment recovery all passed. The longer dependency-outage suite was not rerun in this five-minute window; the new lost-reply test and restart/recovery test cover the changed submission/reconciliation boundary. History caching, more complex SQL restructuring, custom batching, and further memory/pool tuning were deliberately excluded from this time box.
 
 Post-change five-second local payment smoke: 2,539 successful requests, zero errors, 505.7 requests/sec; p50 27.969 ms, p95 47.888 ms, p99 102.362 ms (16 clients, 32 wallet pairs, four societies, one-second warm-up). This is not a controlled before/after comparison: the current committed deployment/build configuration also differs from the earlier baseline. No improvement percentage or Azure latency guarantee is claimed. Changes and verification finished within the five-minute budget and remain uncommitted.
+
+## 21. Eight-minute history optimisation — 5 December 2026
+
+Implemented a bounded, society-checked cache of immutable history metadata. TigerBeetle remains authoritative for which transfers exist and for the snapshot boundary; only decoding/retrieval of already validated operation descriptions is avoided on hits. Cache misses retain the existing parameterised SQL lookup and full event matching. Cache entries are fixed-size values with at most two transfer descriptions, so callers cannot mutate shared slices and entry size cannot grow with user input. FIFO eviction bounds the entry count. The default capacity is 10,000 (`MM_HISTORY_CACHE_ENTRIES`); zero disables it. Cache statistics are available in private diagnostics.
+
+Added an independent history concurrency limit, default two (`MM_HISTORY_MAX_INFLIGHT`). Excess calls return ResourceExhausted before consuming public admission capacity, rather than queuing behind expensive reads and starving payments. Responses are never truncated. UUID tie-breaking during history sorting now compares raw bytes rather than allocating UUID strings.
+
+Focused tests cover bounded eviction, disabled caching, cross-society cache misses, value ownership, concurrent cache access, and payment admission while history is full. A live test warms the cache, adds a new bridge payment, verifies that it appears with its original logical ID/endpoints, checks archived-account history, and checks another society remains empty.
+
+Pre-change local baseline: two history workers, two accounts with 1,001 transfers each, one-second warm-up and five seconds measured: 303 successful requests (60.3/sec), p50 30.571 ms, p95 43.663 ms, p99 58.219 ms, zero errors. This new baseline uses the current deployment configuration and two workers to avoid conflating cache benefit with the new admission limit.
+
+Post-change matching local history run: 957 successful requests (191.1/sec), p50 9.896 ms, p95 14.247 ms, p99 17.992 ms, zero errors. Observed successful throughput was about 3.2 times the immediate pre-change run, and p95 was about 67% lower. Both runs used two workers, the same history size, the same configuration and warm-up/duration, and zero overload rejections. They created separate equivalent synthetic datasets; this is one short local before/after comparison, not sustained target-VM capacity evidence.
+
+Verification passed: full Go suite, focused cache/runtime/ledger race tests, go vet, mandatory Docker build, live contract and concurrent-overdraft checks, complete 8,200-transfer history, archive race, cache visibility/isolation checks, and full container recreation with exact recovery. New configurable defaults are operational starting points, not Azure-optimal claims. No schema migration, bank validation change, durability relaxation, or application batching was introduced.
+
+Final checks also passed on the new image: real TigerBeetle and PostgreSQL outages, SIGKILL with 64 pending payments, exact recovery without duplication, restored readiness, and the retained-log privacy scan. Work finished within the eight-minute limit. All changes from this history optimisation are left uncommitted for the user; the previous payment optimisation is already in commit 4295f70.
+
+## 22. Comparison after teammate pull — 5 December 2026
+
+Compared committed main `6997357` against that commit plus the uncommitted history changes. Committed main was built from a temporary git archive; the working tree was never checked out/reset. Both used identical pulled Compose settings, including banking pool 8 and banking admission 128. Database volumes were shared sequentially, with fresh equivalent synthetic fixtures for each case. Each first-pass case used one-second warm-up and five seconds measured. These are short local closed-loop tests, not Azure-capacity guarantees.
+
+| Workload / callers | Main success/sec | Improved success/sec | Main p95 ms | Improved p95 ms | Main errors | Improved errors |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| history / 2 | 57.8 | 184.0 | 50.467 | 15.046 | 0 | 0 |
+| payment / 16 | 606.4 | 599.3 | 33.801 | 33.960 | 0 | 0 |
+| bridge / 16 | 563.1 | 581.0 | 35.414 | 35.117 | 0 | 0 |
+| bank / 16 | 847.6 | 856.9 | 24.355 | 24.972 | 0 | 0 |
+| bank / 64 | 963.1 | 932.9 | 73.145 | 83.192 | 0 | 0 |
+| mixed / 16 | 892.0 | 703.3 | 34.209 | 45.654 | 0 | 0 |
+| history / 16 | 131.4 | 148.4 | 158.978 | 24.380 | 0 | 40324 |
+
+**Important:** the default history admission limit of two rejected 40,324 requests at 16 callers. The history throughput at two callers improved without rejections, but successful-only latency does not describe the overload experience. The two-call limit is an explicit tradeoff, not an unqualified performance win. A temporary 16-call limit was evaluated separately, with results below. Main and improved both had zero banking errors at 16 and 64 callers with the teammate settings.
+
+Raw first-pass results: `/tmp/stormnight-main-comparison.jsonl`. The mixed-case first-pass difference needs repeat measurement; no conclusion of a general payment/banking regression or improvement is drawn from one five-second sample.
+
+### Follow-up: history admission and mixed-run variability
+
+| Variant / workload | Successful/sec | p95 ms | p99 ms | Errors |
+| --- | ---: | ---: | ---: | ---: |
+| improved-history-limit16 / history | 323.7 | 73.151 | 104.882 | 0 |
+| improved-repeat / mixed | 838.1 | 36.282 | 51.106 | 0 |
+| main-repeat / mixed | 708.0 | 40.522 | 129.113 | 0 |
+
+The temporary history limit of 16 served all requests at 16 callers and retained the cache speedup: 323.7 successful requests/sec, versus 131.4 on committed main. The follow-up history run used two seconds of warm-up rather than one, and five seconds measured. This is a promising tested setting for that workload, not proof of optimality on Azure or under simultaneous payment/history pressure. Calls above the configured history limit can still be rejected.
+
+Mixed runs reversed their ordering: the first pass was main 892.0 vs improved 703.3 requests/sec, while the ten-second repeat was main 708.0 vs improved 838.1. That variability does not support a general regression or gain claim for the mixed workload, which contains no history requests. The clear repeatable improvement is warm history metadata reuse.
+
+Recommendation from this check: retain immutable history caching and consider setting `MM_HISTORY_MAX_INFLIGHT: "16"` in Compose when the harness issues concurrent history calls. The current default of two is intentionally restrictive and caused heavy rejection at 16 callers. No source/configuration change was made by this benchmark task; the test stack was restored to the improved image with repository defaults (history limit two, teammate banking pool/admission 8/128). History changes remain uncommitted, including the new cache files. Both compared versions already contain payment optimisation commit 4295f70.
+
+Raw follow-up results: `/tmp/stormnight-main-comparison-followup.jsonl`. No commits or pushes were performed.

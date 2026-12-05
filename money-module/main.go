@@ -82,7 +82,17 @@ func run() error {
 		client.Close()
 		return err
 	}
-	service := app.New(&store.Store{Pool: p, Completion: completion}, &ledger.Engine{Client: client}, limit, capacity)
+	historyCapacity, err := rt.Int("MM_HISTORY_CACHE_ENTRIES", 10000, 0, 100000)
+	if err != nil {
+		client.Close()
+		return err
+	}
+	historyInflight, err := rt.Int("MM_HISTORY_MAX_INFLIGHT", 2, 1, 64)
+	if err != nil {
+		client.Close()
+		return err
+	}
+	service := app.New(&store.Store{Pool: p, Completion: completion}, &ledger.Engine{Client: client}, limit, capacity, historyCapacity)
 	defer service.Stop()
 	// Losing this session releases the single-coordinator lock. Stop work as
 	// soon as that is detected; never silently reconnect without the lock.
@@ -122,7 +132,7 @@ func run() error {
 		return err
 	}
 	defer conn.Close()
-	server, metrics := rt.NewServer(limit, map[string]*pgxpool.Pool{"foreground": p, "completion": completion})
+	server, metrics := rt.NewServer(limit, map[string]*pgxpool.Pool{"foreground": p, "completion": completion}, historyInflight)
 	metrics.Extra = service.Stats
 	log.Printf("configuration: foreground_connections=%d completion_connections=%d max_inflight=%d cache_entries=%d", p.Config().MaxConns, completion.Config().MaxConns, limit, capacity)
 	pb.RegisterMoneyModuleServer(server, &transport.Server{App: service, Bank: pb.NewMoneyModuleClient(conn)})
