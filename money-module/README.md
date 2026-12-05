@@ -98,6 +98,25 @@ COMPOSE_PROJECT_NAME=stormnight-verify ./vm/benchmark.sh -mode payment -workers 
 
 Benchmark modes: `metadata`, `payment` (root funding), `bridge`, `bank` (audited reads), `history`, and `mixed` (metadata/payment/bridge/bank). Use `-wallets 1 -societies 1` for contention and `-history-seed 8200` for larger history. Setup and warm-up are excluded from samples; elapsed time includes draining calls. Output includes successful throughput, successful p50/p95/p99, all gRPC status counts, and protobuf response bytes. The generator creates durable synthetic data and does not erase it. It is closed-loop; add arrival-rate-controlled overload tests before making saturation claims. Run the generator on a separate host for target-VM measurements.
 
-The persistence test simulates both an operation prepared but not submitted and an operation executed by TigerBeetle whose PostgreSQL outcome is missing. It verifies original IDs, balances, history, and bank decryption after recreation. Full process-kill tests at every state boundary and long dependency-outage tests remain additional release exercises.
+The persistence test simulates both an operation prepared but not submitted and an operation executed by TigerBeetle whose PostgreSQL outcome is missing. It verifies original IDs, balances, history, and bank decryption after recreation. The additional outage harness tests real dependency stops and a SIGKILL with pending payments; exhaustive process-kill coverage at every state boundary and long-duration soak tests remain future exercises.
 
 Databases run on the application VM. Deploy on the assigned Australian-region host; local Docker tests do not verify Azure region, attached disk performance, or the 2-vCPU/4-GB budget. See `progress.md` for evidence and the order of future optimisations.
+
+## Additional release checks
+
+```bash
+# Run from the repository root. Secret tests use temporary directories.
+python3 -m unittest discover -s vm -p test_prepare_secrets.py -v
+
+# DISRUPTIVE: isolated test/verify project only. Stops each database in turn,
+# tests caller timeouts/admission bounds, kills Money Module, then restores it.
+COMPOSE_PROJECT_NAME=stormnight-verify ./vm/test-outages.sh
+
+# Scans retained logs for known synthetic bank fields and persisted secrets.
+# Only pass/fail labels are printed; no log contents or secret values are shown.
+COMPOSE_PROJECT_NAME=stormnight-verify python3 vm/check-logs.py
+```
+
+The outage test waits for public gRPC readiness after restoration, including Docker restart backoff. It checks 80 concurrent requests, a maximum of 64 durable pending payments, continued admission protection after caller timeouts, and matching recovered IDs/history/balances. It tests a finite outage and one abrupt crash window; it is not an exhaustive multi-hour failure campaign.
+
+Only the organisers can access the assigned Azure VM. They own final host/region verification, public VNet reachability, and measurements on the actual 2-vCPU/4-GB machine. No remote deployment was performed by this task. Preserve `.devcontainer/mm.runtime.env` and both data volumes across deployments. Bootstrap creates synthetic-free infrastructure; the test/benchmark scripts create synthetic data and should run only on the selected test stack.

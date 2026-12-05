@@ -1,6 +1,6 @@
 # Money Module implementation plan and progress
 
-> **Status: design and implementation handoff; application changes are not implemented by this document.**
+> **Status: core implementation is in the working tree; local build, contract, concurrency, history, and restart/recovery checks passed. Azure deployment and performance acceptance remain.**
 > Prepared on 5 December 2026, Australia/Sydney. Repository inspected at commit `d74f1e4`.
 > Update the progress tracker and evidence as work lands. An unchecked task is planned, not complete.
 
@@ -68,9 +68,9 @@ Do not add `-v` to the persistence test: that deletes the named volumes being te
 
 The event disallows AI suggestions for “latency skips.” This plan preserves validation, audits, durable completion, and the required responses. It does not rely on omitting required work; organiser interpretation of that phrase remains outside this document.
 
-## 3. Current repository findings
+## 3. Initial repository findings
 
-These are static inspection findings, not results of a new build or load test.
+These describe the initial inspection before implementation. See section 18 for the actual implementation and test evidence.
 
 | Area | Observed state | Work required |
 | --- | --- | --- |
@@ -660,46 +660,119 @@ The hardware concern comes from [TigerBeetle's production guidance](https://docs
 
 ## 18. Progress and partner handoff
 
-### Completed by this documentation task
+### Implementation handover — 5 December 2026
 
-- [x] Read the event, deployment requirements, new contract, and supplied proto.
-- [x] Inspect current handlers, service, schema, Docker, and bootstrap structure.
-- [x] Compare the earlier proposals and record the chosen architecture/tradeoffs.
-- [x] Document implementation sequence, verification gates, and optimisation boundaries.
-- [ ] Implement the application changes in M0–M7.
-- [ ] Run application build/unit/integration/load tests for this design.
+The implementation was committed concurrently as `f1d9828` ("jason's eight feature"). This task did not create that commit or push it. The final handover, outage tests, log scanner, and secret-provisioning tests remain uncommitted for the user's final commit. Concurrent partner changes through `784e5f3` were preserved. The active public entrypoint now uses `internal/transport`, `internal/app`, `internal/store`, `internal/ledger`, and `internal/banking`. The earlier `internal/grpc`, `internal/service`, `internal/repository`, and generated SQL packages remain but are not wired into the new server. Consult [money-module/README.md](money-module/README.md) for commands, configuration, and the code map.
 
-### Implementation tracker
+### Eight contract requirements
 
-| Milestone | Owner | Commit/PR | Evidence | Remaining risks |
-| --- | --- | --- | --- | --- |
-| M0 | Unassigned | — | — | Build/start not verified for proposed version |
-| M1 | Unassigned | — | — | Schema adoption and runtime permissions |
-| M2 | Unassigned | — | — | Provisioning and archive races |
-| M3 | Unassigned | — | — | Partial failure/replay and resource bounds |
-| M4 | Unassigned | — | — | Complete history and logical reconstruction |
-| M5 | Unassigned | — | — | Key lifecycle, audit, and deletion |
-| M6 | Unassigned | — | — | Cache correctness and measured footprint |
-| M7 | Unassigned | — | — | Exact deployment/persistence tests |
-| M8 | Unassigned | — | — | No performance gains demonstrated yet |
+| Requirement | Implemented behaviour | Evidence / boundary |
+| --- | --- | --- |
+| 1. Input quality | Exact 16-byte UUID parsing; society/wallet eligibility; ASCII BSB and account-number validation; holder validation | Unit and live contract tests passed |
+| 2. Encryption at rest | AES-256-GCM encrypts BSB, account number, and holder together; random nonce; account-bound authenticated data; persisted environment key | Crypto round-trip, tamper, nonce, cross-account, and persisted-bank tests passed |
+| 3. Masking and log privacy | Only last four account digits returned; errors sanitised; no request payload logging | Response/ciphertext checks passed; repeatable scan found no known raw banking fixture values or persisted secrets in retained Compose logs |
+| 4. Audit | Successful bank operations and audit commit together; rejected handler attempts receive separate PII-free audits; runtime role cannot mutate audit rows | Live create/read/update/delete audit counts and UPDATE/DELETE/TRUNCATE denial passed. Requests rejected before handler admission do not execute a bank operation |
+| 5. Destruction | ArchiveBankDetails hard-deletes the encrypted row; audit retained | Live row-count and subsequent NotFound checks passed. This is contract-level hard deletion, not physical erasure from historical database backups/WAL |
+| 6. Correction | Update replaces encrypted details with fresh nonce; subsequent read returns corrected masked data | Live update/read checks passed |
+| 7. Australian residency | All services/databases run locally on the assigned VM; no external data service introduced | Deployment must use the supplied Australian-region VM. Local tests cannot attest actual Azure region |
+| 8. Persistence | Named PostgreSQL/TigerBeetle volumes, stable secrets, prepared-operation reconciliation before readiness | Full down/up recreation passed with balances, history, metadata, and bank details intact |
 
-After each milestone, the implementer should record: changed behaviour, reason, affected interfaces/schema, verification commands/results, remaining failures, and any deviation from this plan. Mark a feature complete only with evidence; do not use “production-ready” as a substitute for the tested limitations.
+Multi-society isolation, accurate wallet metadata, five payment routes, and three history routes are also implemented and exercised. UpdateAccount/UpdateBudget intentionally remain Unimplemented under the supplied scope exception.
 
-### Configuration and benchmark evidence template
+### Milestone status
 
-| Field | Value to record |
+| Milestone | Implementation / evidence | Remaining work |
+| --- | --- | --- |
+| M0: contract/build | Supplied proto installed, generated bindings, pinned tool image, exact Docker build and healthy bootstrap passed | Final coordinator configuration fix rebuilt successfully; target-VM verification belongs to organisers |
+| M1: schema/errors | Embedded canonical baseline, checksum/advisory locking, runtime roles, exact UUID/error mapping; repeat bootstrap passed | Explicit legacy-data mapping if adopting wallets without society assignment |
+| M2: lifecycle | Per-society ledgers/root/pools; independent wallet IDs; provisioning states and archive barriers; live metadata/isolation/archive tests passed | More exhaustive creation/archive race cases |
+| M3: payments/recovery | Durable exact payloads/IDs; linked bridge legs; bounded background reconciliation; reserved completion pool; concurrent overdraft and replay tests passed | Real dependency stops and SIGKILL with pending payments passed; exhaustive boundary coverage and extended soak remain future work |
+| M4: history | Complete timestamp-bounded paging; original logical IDs/endpoints; ledger-backed reconstruction; 8,200-transfer test passed | Very large responses, history under sustained concurrent writes, memory profiling |
+| M5: banking | Private service, AES-GCM, key sentinel, validation/masking, atomic audits, hard deletion, least-privilege roles | Physical backup retention and explicit key rotation are separate designs |
+| M6: bounded resources/cache | Immutable wallet-to-society cache, admission limits, archive limiter, pool separation, metrics | Target-VM memory/load tuning; cache-off comparative benchmark |
+| M7: deployment/verification | Non-root runtime, matching TigerBeetle 0.17.9 client/server, PostgreSQL 18.6, stable secrets, repeat bootstrap and recreation passed | Target Azure acceptance is organiser-owned; final local image verified |
+| M8: optimisation | Benchmark harness and diagnostics implemented; short local smoke measurement recorded below | Comparative experiments, microbatching, PGO, further cache changes deliberately deferred until measurement |
+
+### Important implementation decisions and deviations
+
+1. **Explicit pgx rather than regenerated starter sqlc.** The starter SQL schema/query stream conflicts with the deployed bootstrap schema. The new path uses typed scans and parameterised statements in its active packages, with a standalone embedded adoption baseline (`00004_stormnight.sql`). Old migrations are not replayed first. `vm/init_db.sql` points to this single schema source. The runner checks a persisted checksum; extend it with a forward migration rather than modifying an applied file.
+2. **Refuse ambiguous legacy adoption.** Existing ordinary wallets without society ownership cannot be safely assigned automatically. Bootstrap fails with a migration diagnostic instead of deleting records or inventing ownership. Fresh deployment and repeat bootstrap were tested.
+3. **One shared native ledger client.** No application batch timer or queue was added. It is premature to pay extra queueing latency before testing the baseline. `MM_LEDGER_MODE`/`MM_BATCH_*` in the design are future switches, not active settings.
+4. **Cache only wallet-to-society routing.** Active eligibility is reread and locked in PostgreSQL. Cache hits save a routing lookup; they do not skip archive checks, journal writes, ledger checks, or bank audits. Capacity is bounded, with simple eviction and zero-capacity disable support. No Redis or Rust rewrite was added.
+5. **Two database commits are intentional for financial operations.** Prepare exact IDs/payload durably, submit/reconcile ledger events, then commit outcome. A successful reply waits for both ledger confirmation and durable outcome. Caller cancellation leaves accepted work recoverable. The public API has no caller idempotency token; a new caller retry is a new operation.
+6. **Reserved completion connections prevent archive starvation.** Default pools are 4 foreground + 2 completion + 2 banking. A dedicated coordinator ownership connection adds one, for 9 steady-state application connections. One archive waiter holds database resources at a time. Admission bounds both requests and accepted background financial work.
+7. **Single coordinator, not HA.** An advisory lock rejects a second coordinator. A two-second heartbeat detects loss and stops the service; it is not a fencing token or permission to deploy replicas. Shutdown prevents new worker registration and closes the native client once. The latest source fix obtains the coordinator connection config from the parsed pool config so DSN pool settings are not sent to PostgreSQL as server parameters.
+8. **Persisted secrets are fail-closed.** A protected master environment file produces service-specific files. Existing-volume detection refuses replacement credentials if the master file is lost. A sentinel validates the key before readiness. A separate process with the wrong key was tested and exited with a sanitised error.
+9. **io_uring needs container permissions.** The native TigerBeetle client required the same seccomp allowance as the supplied server in local Docker. Money and TigerBeetle use `seccomp:unconfined`; application processes remain non-root. Review a narrower syscall profile separately if required by the deployment host.
+10. **Constants describe stored meaning or contract semantics.** UUID size, bank field validation, ledger account/payment/leg codes, operation format version, and encryption format must not change as tuning experiments. Ledger allocation starts at 1000 to avoid starter IDs. Pool/admission/cache sizes are tunable defaults, not proven optimal values. See section 14.
+
+### Verification actually run
+
+- `go test ./...`: passed across active and retained packages. Live integration tests skip unless explicitly enabled.
+- `go test -race ./...`: passed. This tests Go code in those packages; it does not instrument the separately built running server used by integration tests.
+- `go vet ./...`: initial test-literal warnings were fixed; final check passed.
+- Required `docker build -f money-module/Dockerfile -t money-module .`: passed. The final rebuild including the coordinator connection-config fix also passed, followed by bootstrap, contract/concurrency tests, and full container recreation.
+- Bootstrap on isolated Compose project `stormnight-verify`: passed; repeat bootstrap with existing volumes/key also passed.
+- Live TestContract: passed, including all five payment routes, cross-society rejection, correct logical history, masking/correction/deletion, and runtime audit permission checks.
+- Live TestConcurrentOverdraft: passed; 20 concurrent spends against a balance of 10 produced exactly 10 successful spends.
+- Live TestHistoryPagination: passed with 8,200 transfers, beyond a single 8,189-event TigerBeetle page; account and society histories matched.
+- Live TestArchiveRace: passed; archive rejected later payments and allowed already admitted work to settle.
+- `vm/test-persistence.sh`: passed after full container recreation, preserving balances and encrypted details. A prepared-but-unsubmitted payment completed; an executed payment with missing SQL outcome reconciled without duplicate financial execution.
+- Wrong-key banking startup: refused as expected, with no raw key/bank data in the error.
+- Shell syntax and `git diff --check`: passed.
+- Final-source follow-up: Docker rebuild, repeat bootstrap, all live contract/concurrency/history tests, and full persistence/recovery recreation passed again.
+- `vm/test-outages.sh`: passed for TigerBeetle and PostgreSQL stops. During the ledger outage, 80 concurrent callers produced 64 deadline responses and 16 capacity rejections; exactly 64 prepared payments remained durable. Eight further calls were rejected after the first callers timed out, proving cancellation did not free accepted-work slots. After a 15-second additional outage hold and SIGKILL, all 64 recovered with matching IDs, history, and balances, without duplicates. PostgreSQL outage produced 80 Unavailable responses; coordinator exited on ownership loss, restarted, and recovered public readiness and successful new payments after database restoration.
+- The first outage harness run observed a false failure from Compose's stale unhealthy status during Docker restart backoff. Diagnostics confirmed eventual application recovery. The harness now waits up to 180 seconds for the public gRPC health check; the complete rerun passed. No application change was needed.
+- `python3 -m unittest discover -s vm -p test_prepare_secrets.py -v`: all four tests passed (stable re-provisioning, 0600 permissions, missing key with existing volume, wrong override, invalid initial key).
+- `COMPOSE_PROJECT_NAME=stormnight-verify python3 vm/check-logs.py`: passed across retained Compose logs, checking known synthetic raw bank values and actual persisted runtime secret values without printing them.
+- Go race tests and vet passed after adding the outage tests. Live integration exercises the normal container build, not an instrumented race build.
+
+The restart test seeds durable states on both sides of ledger submission, and the outage test performs a real abrupt kill with prepared work. Neither claims every possible process-kill/network-failure boundary was injected, nor multi-hour outage coverage. Missing/invalid/mismatched key provisioning paths now have isolated automated tests. Log scanning checks known synthetic values and persisted secrets; it cannot prove privacy for arbitrary future log statements.
+
+### Local benchmark smoke evidence
+
+Command: `COMPOSE_PROJECT_NAME=stormnight-verify ./vm/benchmark.sh -mode payment -duration 5s -warmup 1s -workers 16 -wallets 32 -societies 4`.
+
+| Field | Observed value |
 | --- | --- |
-| Commit and build mode | — |
-| VM, region, disk SKU | — |
-| Go/TigerBeetle/PostgreSQL versions | — |
-| Effective pools/admission/cache/batch settings | — |
-| Container limits and Go memory targets | — |
-| Workload, dataset size, duration, warm-up, concurrency | — |
-| Successful throughput and p50/p95/p99 | — |
-| Business/overload/internal errors | — |
-| Peak RSS/CPU and disk behaviour | — |
-| Correctness/restart checks | — |
-| Decision: keep/revert and reason | — |
+| Environment | Local Docker Desktop Linux/amd64; Docker reported 7.749 GiB available; not Standard_F2als_v6 |
+| Ledger/database | TigerBeetle client/server 0.17.9; PostgreSQL 18.6 |
+| Workload | Root funding; 16 concurrent clients; 32 accounts over 4 societies; 1 second warm-up |
+| Successful operations | 1,876; all returned OK |
+| Measured duration including drain | 5.021 seconds |
+| Successful throughput | 373.6 operations/second |
+| Successful p50 / p95 / p99 | 38.074 / 62.201 / 157.819 ms |
+| Response payload total | 41,272 protobuf bytes |
+| Approximate container-memory snapshot during local exercise | Money 48.91 MiB; banking 12.42 MiB; PostgreSQL 65.64 MiB; TigerBeetle 1.452 GiB |
+
+These numbers verify the harness; they are not a capacity claim, an Azure prediction, a measured improvement, or a memory peak. CPU usage exceeded the target VM's two-core budget during local exercises. The generator shares the local Docker host and uses closed-loop traffic. Future comparisons must use equal hardware/data/concurrency, sustained runs, error counts, and an external generator where possible. Do not add a batcher based on this single short run.
+
+### Final local workload sweep
+
+All seven workloads ran sequentially after outage recovery with 16 clients, 1 second warm-up, and 10 seconds measured traffic each. Setup/warm-up are excluded. The history workload used two accounts with 1,001 transfers each; other spread workloads used 32 wallet pairs across four societies. The contention workload used one pair in one society. All **68,524 measured requests returned OK**.
+
+| Workload | Successful requests/sec | p50 ms | p95 ms | p99 ms | Errors |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| metadata | 4340.0 | 3.375 | 5.977 | 8.266 | 0 |
+| payment | 478.4 | 32.497 | 42.038 | 49.028 | 0 |
+| bridge | 425.1 | 36.109 | 47.892 | 71.110 | 0 |
+| bank | 441.5 | 33.948 | 48.411 | 94.264 | 0 |
+| history | 117.7 | 128.924 | 183.569 | 277.695 | 0 |
+| mixed | 629.6 | 31.753 | 44.931 | 52.030 | 0 |
+| payment (one wallet) | 409.9 | 35.359 | 62.593 | 119.677 | 0 |
+
+These are short local baselines, not evidence of an optimisation gain or sustainable Azure capacity. No batching, durability flags, validation shortcuts, or unmeasured pool changes were enabled. Bank reads still include durable audits. History responses scale with transfer count; this run transferred about 73.5 MB of history protobuf responses. The raw local results are in `/tmp/stormnight-release-benchmarks.jsonl`; the summary above is preserved in this document.
+
+Only organisers can run target-VM acceptance. Release checks available locally are complete; deployment/region verification and target-machine measurements remain explicitly organiser-owned.
+
+### Partner's next steps
+
+1. Implementation files are in commit `f1d9828`; include the final README/progress.md updates, integration outage test, and three vm verification scripts in your final commit. Runtime `.env` files were verified ignored and untracked. Nothing was pushed by this task.
+2. Organisers must run the image build and bootstrap on the assigned Australian-region VM, retaining the runtime secrets file and named volumes. The user confirmed only organisers have access. They must confirm effective region, memory, disk, and public port; all these commands passed locally.
+3. Run `vm/test-integration.sh` and `vm/test-persistence.sh` against a test stack before event traffic. The persistence script restarts the entire selected stack; never add `-v`.
+4. Repeat `vm/benchmark.sh` workloads on target-equivalent hardware: metadata, payment, bridge, bank, history, mixed, and one-wallet contention. The local baseline and dependency-outage exercises are recorded here; extended soak and combined archive/write pressure remain future experiments.
+5. Record target-VM p50/p95/p99, success/error rates, CPU, container memory peaks, pool waits, pending age, and cache hit rate. Tune pool/admission settings before experimenting with microbatching.
+6. Keep the invariants in sections 7–13. Any later mutable cache, multiple coordinators, caller idempotency extension, key rotation, journal retention change, or Rust rewrite needs a separate justification and correctness tests.
 
 ## 19. Reference material
 
@@ -719,4 +792,4 @@ These sources explain mechanisms; verify compatibility with the pinned software 
 - [Go runtime settings](https://go.dev/src/runtime/extern.go): soft memory limits and native-memory exclusions.
 - [Go PGO](https://go.dev/doc/pgo): representative profiling before compiler optimisation.
 
-The next implementation action is **M0: replace/regenerate the public contract and prove the exact build/bootstrap path**, followed by M1 schema/error foundations. No caching or batching experiment should hide a failing contract test.
+The next release action is **final-image verification on the target VM**, followed by measured M8 experiments. No caching or batching experiment should hide a failing contract test.
