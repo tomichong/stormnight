@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -81,8 +83,41 @@ func init_tb() (tb.Client, error) {
 	return client, nil
 }
 
+// Default Postgres pool size. pgxpool's own default is max(4, NumCPU), which
+// is 4 on a 2 vCPU host. Each transfer performs several sequential reads, so
+// that cap leaves requests queueing for a connection while the CPU sits idle.
+// 16 keeps Postgres (max_connections=100 by default) well within limits.
+const defaultPgMaxConns int32 = 16
+
+func newPgPool(initCtx ctx.Context, dbURL string) (*pgxpool.Pool, error) {
+	cfg, err := pgxpool.ParseConfig(dbURL)
+	if err != nil {
+		return nil, fmt.Errorf("invalid MM_DATABASE_URL: %w", err)
+	}
+
+	// An explicit pool_max_conns in the URL wins; otherwise use MM_PG_MAX_CONNS
+	// or the default above.
+	parsedURL, _ := url.Parse(dbURL)
+	if parsedURL == nil || !parsedURL.Query().Has("pool_max_conns") {
+		cfg.MaxConns = defaultPgMaxConns
+		if raw := os.Getenv("MM_PG_MAX_CONNS"); raw != "" {
+			n, err := strconv.ParseInt(raw, 10, 32)
+			if err != nil || n < 1 {
+				return nil, fmt.Errorf("invalid MM_PG_MAX_CONNS %q", raw)
+			}
+			cfg.MaxConns = int32(n)
+		}
+	}
+	// Keep a few warm connections so a burst does not pay connection setup.
+	cfg.MinConns = min(4, cfg.MaxConns)
+
+	return pgxpool.NewWithConfig(initCtx, cfg)
+}
+
 func main() {
-	grpcServer := grpc.NewServer()
+	grpcServer := grpc.NewServer(
+		grpc.ChainUnaryInterceptor(handlers.RecoveryInterceptor),
+	)
 
 	initCtx, cancel := ctx.WithTimeout(ctx.Background(), 10*time.Second)
 	defer cancel()
@@ -92,10 +127,11 @@ func main() {
 		log.Fatal("MM_DATABASE_URL environment variable is required")
 	}
 
-	dbPool, err := pgxpool.New(initCtx, dbURL)
+	dbPool, err := newPgPool(initCtx, dbURL)
 	if err != nil {
 		log.Fatalf("Failed to initialise Postgres Pool: %v", err)
 	}
+	log.Printf("Postgres pool max connections: %d", dbPool.Config().MaxConns)
 	defer dbPool.Close()
 	if err = dbPool.Ping(initCtx); err != nil {
 		log.Fatalf("Failed to ping Postgres: %v", err)

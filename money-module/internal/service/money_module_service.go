@@ -138,16 +138,21 @@ func (MMS MoneyModuleService) CreateAccount(
 	return err
 }
 
+// ErrUnsupportedOwnerType is returned when a stored account's owner type has
+// no proto equivalent. The system accounts seeded by vm/init_db.sql are owned
+// by PLATFORM/WORLD, so any client can reach this path by reading one of their
+// IDs: it must be an error, not a panic.
+var ErrUnsupportedOwnerType = errors.New("unsupported owner type")
+
 // helper to convert from repo type -> handler type
-// probably shouldn't exist but we ball
-func toProtoOwnerType(t db.OwnerType) pb.OwnerType {
+func toProtoOwnerType(t db.OwnerType) (pb.OwnerType, error) {
 	switch t {
 	case db.OwnerTypeUSER:
-		return pb.OwnerType_USER
+		return pb.OwnerType_USER, nil
 	case db.OwnerTypeORGANISATION:
-		return pb.OwnerType_ORG
+		return pb.OwnerType_ORG, nil
 	default:
-		panic("unsupported owner type: " + t)
+		return pb.OwnerType_USER, fmt.Errorf("%w: %s", ErrUnsupportedOwnerType, t)
 	}
 }
 
@@ -163,8 +168,12 @@ func (MMS MoneyModuleService) ReadAccount(
 		return pb.OwnerType_USER, nil, pb.WalletType_BUDGET, "", false, err
 	}
 
+	ownerType, err := toProtoOwnerType(account.OwnerType)
+	if err != nil {
+		return pb.OwnerType_USER, nil, pb.WalletType_BUDGET, "", false, err
+	}
 	ownerID := &pb.UUID{Value: account.OwnerID.Bytes[:]}
-	return toProtoOwnerType(account.OwnerType),
+	return ownerType,
 		ownerID,
 		pb.WalletType_BUDGET,
 		account.AccountName,
@@ -424,22 +433,27 @@ func (MMS MoneyModuleService) validateAccount(
 	return constants.TransactionSuccess, nil
 }
 
-// helper to check that a liquidity pool is in a valid state
-func (MMS MoneyModuleService) mustReadLiquidityPool(
+// helper to read a liquidity pool. A missing pool means the bootstrap seed
+// never ran, which is an invariant violation; any other error (timeout,
+// cancelled request, exhausted pool) is transient and must fail only this
+// request rather than the process.
+func (MMS MoneyModuleService) readLiquidityPool(
 	ctx context.Context,
 	id tb.Uint128,
 	label string,
-) db.Account {
+) (db.Account, error) {
 	pgID := pgtype.UUID{Bytes: id.Bytes(), Valid: true}
 	pool, err := MMS.queries().ReadAccount(ctx, pgID)
-	if err != nil {
+	if errors.Is(err, pgx.ErrNoRows) {
 		panic(fmt.Sprintf(
-			"invariant violation: %s liquidity pool missing in postgres: %v",
+			"invariant violation: %s liquidity pool missing in postgres",
 			label,
-			err,
 		))
 	}
-	return pool
+	if err != nil {
+		return db.Account{}, fmt.Errorf("failed to read %s liquidity pool: %w", label, err)
+	}
+	return pool, nil
 }
 
 func (MMS MoneyModuleService) sameLedgerTransfer(
@@ -521,8 +535,14 @@ func (MMS MoneyModuleService) crossLedgerTransfer(
 	if err != nil {
 		return [16]byte{}, status, err
 	}
-	fromPool := MMS.mustReadLiquidityPool(ctx, from.poolID, string(from.typ))
-	toPool := MMS.mustReadLiquidityPool(ctx, to.poolID, string(to.typ))
+	fromPool, err := MMS.readLiquidityPool(ctx, from.poolID, string(from.typ))
+	if err != nil {
+		return [16]byte{}, constants.TransactionInternalError, err
+	}
+	toPool, err := MMS.readLiquidityPool(ctx, to.poolID, string(to.typ))
+	if err != nil {
+		return [16]byte{}, constants.TransactionInternalError, err
+	}
 	status, err = MMS.validateAccount(
 		ctx,
 		to.id,

@@ -309,16 +309,17 @@ func TestReadAccount(t *testing.T) {
 		}
 	})
 
-	t.Run("unsupported owner type panics", func(t *testing.T) {
+	t.Run("unsupported owner type returns error", func(t *testing.T) {
 		store := newFakeAccountStore()
 		acc := makeAccount(id, db.AccountTypeREAL, false)
 		acc.OwnerType = db.OwnerTypePLATFORM
 		store.accounts[id] = acc
 		svc := MoneyModuleService{Queries: store}
 
-		assertPanics(t, func() {
-			_, _, _, _, _, _ = svc.ReadAccount(ctx, id, constants.ACCOUNT)
-		})
+		_, _, _, _, _, err := svc.ReadAccount(ctx, id, constants.ACCOUNT)
+		if !errors.Is(err, ErrUnsupportedOwnerType) {
+			t.Fatalf("expected ErrUnsupportedOwnerType, got %v", err)
+		}
 	})
 }
 
@@ -1026,6 +1027,26 @@ func TestAccountToBudget_Panics(t *testing.T) {
 				_, _, _ = svc.AccountToBudget(ctx, accID, budgetID, 100)
 			})
 		})
+	}
+}
+
+func TestAccountToBudget_LiquidityPoolReadErrorDoesNotPanic(t *testing.T) {
+	ctx := context.Background()
+	accID, budgetID := testUUID(22), testUUID(23)
+	store := newFakeAccountStore()
+	seedLiquidityPools(store)
+	store.accounts[accID] = makeAccount(accID, db.AccountTypeREAL, false)
+	store.accounts[budgetID] = makeAccount(budgetID, db.AccountTypeVIRTUAL, false)
+	store.readErrors[constants.GetRealLedgerLiquidityBookId().Bytes()] =
+		context.DeadlineExceeded
+	svc := MoneyModuleService{Tb: &fakeTBClient{}, Queries: store}
+
+	_, status, err := svc.AccountToBudget(ctx, accID, budgetID, 100)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected wrapped DeadlineExceeded, got %v", err)
+	}
+	if status != constants.TransactionInternalError {
+		t.Fatalf("expected TransactionInternalError, got %s", status)
 	}
 }
 
