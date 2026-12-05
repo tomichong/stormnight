@@ -1,4 +1,4 @@
-FROM ghcr.io/tigerbeetle/tigerbeetle:latest
+FROM ghcr.io/tigerbeetle/tigerbeetle:0.17.9
 
 # Clear the inherited ENTRYPOINT
 ENTRYPOINT []

@@ -1,56 +1,94 @@
+name: stormnight
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+x-app: &app
+  image: money-module
+  build:
+    context: ..
+    dockerfile: money-module/Dockerfile
+  networks: [devsoc-network]
+  logging: *logging
+  security_opt: [no-new-privileges:true]
+  restart: on-failure
+
 services:
   warchest-postgres-mm:
-    image: postgres:18-alpine
+    image: postgres:18.6
+    env_file: postgres.runtime.env
     environment:
       POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: password
       POSTGRES_DB: money_module
-    networks:
-      - devsoc-network
-    volumes:
-      - postgres_mm_data:/var/lib/postgresql
+    command: [postgres, -c, shared_buffers=128MB, -c, work_mem=4MB]
+    networks: [devsoc-network]
+    volumes: [postgres_mm_data:/var/lib/postgresql]
+    logging: *logging
+    restart: on-failure
     healthcheck:
-      test: [ "CMD-SHELL", "pg_isready -U postgres" ]
-      interval: 5s
-      timeout: 5s
-      retries: 5
+      test: [CMD-SHELL, "pg_isready -U postgres -d money_module"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
 
   warchest-tigerbeetle:
     build:
       context: ./tigerbeetle
-      dockerfile: Dockerfile
-    networks:
-      - devsoc-network
-    volumes:
-      - tigerbeetle_data:/data
-    security_opt:
-      - seccomp:unconfined
+    networks: [devsoc-network]
+    volumes: [tigerbeetle_data:/data]
+    security_opt: [seccomp:unconfined]
+    logging: *logging
+    restart: on-failure
+
+  migrate:
+    <<: *app
+    profiles: [tools]
+    restart: "no"
+    command: [/app/bin/migrate]
+    env_file: migrate.runtime.env
+
+  banking:
+    <<: *app
+    command: [/app/bin/banking]
+    env_file: banking.runtime.env
+    depends_on:
+      warchest-postgres-mm:
+        condition: service_healthy
+    healthcheck:
+      test: [CMD, /app/bin/healthcheck, localhost:6768]
+      interval: 2s
+      timeout: 4s
+      retries: 60
 
   money_module:
-    build:
-      context: ..
-      dockerfile: money-module/Dockerfile
-    ports:
-      - "6767:6767"
+    <<: *app
+    # TigerBeetle's native client, like the server, requires io_uring syscalls.
+    security_opt: [seccomp:unconfined, no-new-privileges:true]
+    env_file: money.runtime.env
     environment:
-      MM_DATABASE_URL: "postgres://postgres:password@warchest-postgres-mm:5432/money_module?sslmode=disable"
-      TIGERBEETLE_ADDRESS: "warchest-tigerbeetle:3000"
-      MM_PORT: 6767
-    networks:
-      - devsoc-network
+      TIGERBEETLE_ADDRESS: warchest-tigerbeetle:3000
+      MM_BANKING_ADDRESS: banking:6768
+      MM_PORT: "6767"
+    ports: ["6767:6767"]
     depends_on:
       warchest-postgres-mm:
         condition: service_healthy
       warchest-tigerbeetle:
         condition: service_started
-    security_opt:
-      - seccomp:unconfined
-    restart: on-failure
+      banking:
+        condition: service_healthy
+    healthcheck:
+      test: [CMD, /app/bin/healthcheck, localhost:6767]
+      interval: 2s
+      timeout: 4s
+      retries: 60
 
 volumes:
   postgres_mm_data:
   tigerbeetle_data:
-
 networks:
   devsoc-network:
     driver: bridge

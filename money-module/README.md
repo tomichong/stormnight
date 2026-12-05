@@ -1,58 +1,103 @@
-# *Warchest Money Module*
-## What is Money Module:
-This is an implementation of a logged ledger around Tigerbeetle as the OLTP and Postgres as the OLGP.
+# Money Module
 
+The Stormnight service implements isolated societies, real accounts, virtual budgets, five payment routes, complete logical transfer history, and encrypted banking metadata. The public API is the supplied [`mm.proto`](../protos/mm.proto), on **port 6767**. `UpdateAccount` and `UpdateBudget` remain `Unimplemented`, as permitted by the contract.
 
-# For Developers:
-## Use of directories:
-### Cmd:
-Money module drivers and handlers here 
-### Internal:
-Private code, for money-module this will just be our config
-Folder has special treatment from Go compilers
-Money-Module business logic should also exist here
-Simple MVC like structure with grpc/service/repository layers here
-### Pkg:
-Public code, basically library code/generic helps should be placed here
-### Cmd:
-Only main.go will live here for now
-## Endpoints:
+Read [`progress.md`](../progress.md), especially section 18, for implementation decisions, verification evidence, remaining limits, and the optimisation sequence.
 
-All endpoints are exposed over gRPC under the `money_module.MoneyModule` service (defined in `protos/mm.proto`). All `UUID` fields expect 16 raw bytes (`bytes value`).
+## Run from the repository root
 
-### Account & Budget Management (Metadata)
+```bash
+docker build -f money-module/Dockerfile -t money-module .
+./vm/bootstrap.sh
+```
 
-| RPC | Request | Response | Description |
-| :--- | :--- | :--- | :--- |
-| `CreateAccount` | `CreateAccountRequest` (`owner_type`, `owner_id`, `budget_name`) | `WalletDetailsResponse` | Creates a real-ledger account in Postgres and TigerBeetle. |
-| `ReadAccount` | `GetWalletDetailsRequest` (`id`) | `WalletDetailsResponse` | Returns metadata (`owner_type`, `owner_id`, `wallet_type`, `wallet_name`, `is_archived`) for a real account. |
-| `UpdateAccount` | `UpdateAccountRequest` (`id`, `owner_type`, `owner_id`, `wallet_name`) | `WalletDetailsResponse` | Updates a real account's metadata *(currently unimplemented in service layer)*. |
-| `ArchiveAccount` | `ArchiveWalletRequest` (`id`) | `WalletDetailsResponse` | Soft-archives a real account (`archived_at = NOW()`). |
-| `CreateBudget` | `CreateBudgetRequest` (`owner_type`, `owner_id`, `budget_name`) | `WalletDetailsResponse` | Creates a virtual-ledger budget in Postgres and TigerBeetle. |
-| `ReadBudget` | `GetWalletDetailsRequest` (`id`) | `WalletDetailsResponse` | Returns metadata for a virtual budget. |
-| `UpdateBudget` | `UpdateBudgetRequest` (`id`, `owner_type`, `owner_id`, `wallet_name`) | `WalletDetailsResponse` | Updates a virtual budget's metadata *(currently unimplemented in service layer)*. |
-| `ArchiveBudget` | `ArchiveWalletRequest` (`id`) | `WalletDetailsResponse` | Soft-archives a virtual budget (`archived_at = NOW()`). |
+Bootstrap provisions persistent secrets, starts PostgreSQL and TigerBeetle, applies the canonical schema and runtime roles, starts banking and Money Module, and checks gRPC health. Python 3, Docker, and Docker Compose are required. Application containers run as non-root. Reflection and health checks are available on the public gRPC port.
 
-### Money & Transfer Routes
+The first run generates a random encryption key unless `MM_BANK_ENCRYPTION_KEY` supplies a base64-encoded 32-byte key. Secrets persist in `.devcontainer/mm.runtime.env` with mode `0600`; bootstrap derives separate runtime files for each service. These files are excluded from Git and Docker build context. Preserve the master file together with both database volumes. A missing key on an existing deployment or an incompatible supplied key stops startup; it does not silently replace the key.
 
-| RPC | Request | Response | Description |
-| :--- | :--- | :--- | :--- |
-| `PayAccountFromBudget` | `PaymentRequest` (`payer_id` = budget, `payee_id` = account, `amount`) | `PaymentResponse` (`transaction_id`, `status`) | Moves funds from a virtual budget to a real account using two atomically linked transfers via the virtual & real liquidity pools. |
-| `PayBudgetFromAccount` | `PaymentRequest` (`payer_id` = account, `payee_id` = budget, `amount`) | `PaymentResponse` (`transaction_id`, `status`) | Moves funds from a real account to a virtual budget using two atomically linked transfers via the real & virtual liquidity pools. |
-| `PayRootFromAccount` | `RootPaymentRequest` (`non_root_id`, `amount`) | `PaymentResponse` (`transaction_id`, `status`) | Moves funds from a real account to the real-ledger world/root account. |
-| `PayAccountFromRoot` | `RootPaymentRequest` (`non_root_id`, `amount`) | `PaymentResponse` (`transaction_id`, `status`) | Moves funds from the real-ledger world/root account into a real account. |
-| `SendBetweenBudgets` | `SendRequest` (`payer_id`, `payee_id`, `amount`) | `SendResponse` (`transaction_id`, `status`) | Moves funds between two virtual budgets on the virtual ledger. |
-| `GetAccountTransfers` | `TransfersRequest` (`id`) | `TransfersResponse` (`repeated Transfer`) | Lists debits and credits from TigerBeetle for a real account. |
-| `GetBudgetTransfers` | `TransfersRequest` (`id`) | `TransfersResponse` (`repeated Transfer`) | Lists debits and credits from TigerBeetle for a virtual budget. |
-| `GetSocietyTransfers` | `google.protobuf.Empty` | `TransfersResponse` | *Unimplemented* (returns `codes.Unimplemented`). |
+Recreate containers without removing volumes:
 
-### gRPC Status Codes (Transfer & Query Routes)
-* **`InvalidArgument`**: Malformed/non-16-byte UUID, zero amount, identical payer & payee, or wrong account type (e.g. passing a budget where a real account is expected).
-* **`NotFound`**: Account, budget, payer, or payee does not exist in Postgres.
-* **`FailedPrecondition`**: Account/budget is archived or has insufficient funds.
-* **`Internal`**: Unexpected Postgres or TigerBeetle transport/execution error.
+```bash
+docker compose -f .devcontainer/money-module-docker-compose.yml down
+docker compose -f .devcontainer/money-module-docker-compose.yml up -d --wait
+```
 
-# To Build:
-Run command in the warchest folder:
+The default Compose project is `stormnight`. Changing `COMPOSE_PROJECT_NAME` selects different volumes; keep the same name across bootstrap, tests, and recreation. Our local verification uses `stormnight-verify`. Both projects publish port 6767, so they cannot run simultaneously on the same host. Existing starter volumes with ordinary wallets lacking society assignments require an explicit data migration before adoption. Bootstrap refuses to guess which society owns that money.
 
-```docker build -f money-module/Dockerfile -t money-module .```
+## Active implementation
+
+| Path | Responsibility |
+| --- | --- |
+| `main.go` | Public server, pools, shared ledger client, recovery, coordinator ownership |
+| `internal/transport` | UUID parsing, protobuf mapping, error mapping, banking proxy |
+| `internal/app` | Lifecycle, archive barriers, payment journal, immutable routing cache, history reconstruction |
+| `internal/store` | Parameterised metadata queries and eligibility checks |
+| `internal/ledger` | TigerBeetle conversion, linked events, original-ID reconciliation, paged queries |
+| `internal/banking` | Validation, AES-256-GCM, masking, banking and audit transactions |
+| `internal/runtime` | Pool setup, bounded admission, health, shutdown, private diagnostics |
+| `cmd/banking` | Private banking server on 6768 |
+| `cmd/migrate` | Schema and runtime role provisioning |
+| `cmd/bench` | Separate synthetic load generator |
+| `db/postgres/migrate.go` | Embedded, transactionally applied, checksum-verified schema baseline |
+| `internal/integration` | Real gRPC/PostgreSQL/TigerBeetle acceptance and recovery tests |
+
+The earlier `internal/grpc`, `internal/service`, `internal/repository`, and generated SQL packages remain for compatibility with concurrent work, but `main.go` does **not** wire them into the new server. Add behaviour in the active packages above. The new path uses explicit typed pgx scans and parameterised SQL; the old sqlc/goose workflow is not its migration mechanism.
+
+## Durability and concurrency
+
+Each society receives two distinct ledger numbers and its own root and pool accounts. Ordinary wallets have TigerBeetle overdraft protection enabled. A cross-ledger payment is one linked pair of transfers sharing a logical transaction ID. History returns that logical ID and the original endpoints.
+
+Payments and provisioning first persist their exact ledger payload and IDs in PostgreSQL. A bounded background worker submits and reconciles the operation and commits its terminal outcome. Client cancellation does not discard accepted work or free its slot prematurely. Startup reconciles prepared operations before reporting readiness. This provides internal recovery; the supplied API has no caller idempotency key, so callers must not blindly retry a timed-out payment as a new request.
+
+Payment preparation locks current eligibility in a short PostgreSQL transaction. Archiving prevents new preparation and waits for previously prepared operations to settle. A separate completion pool lets those workers finish while an archive holds a foreground connection. Only one archive waiter acquires database resources at a time. Run one Money Module instance; a dedicated PostgreSQL advisory-lock connection rejects a second coordinator and is monitored for loss. This is not a distributed fencing or HA protocol.
+
+The bounded cache stores only immutable wallet-to-society mappings. It never supplies an archive decision, balance, negative lookup, bank response, or history result. Disabling it with capacity zero preserves correctness. A banking read still performs an audit write; banking is therefore not a pure read workload.
+
+## Configuration
+
+Set runtime overrides through Compose `environment` or an override file; exporting arbitrary shell variables does not automatically pass them into containers. Generated service env files are recreated by bootstrap, so do not use them as the permanent home of tuning changes.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `MM_DB_MAX_CONNS` | 4 | Money foreground database connections |
+| `MM_COMPLETION_DB_MAX_CONNS` | 2 | Reserved completion/recovery connections |
+| `MM_BANK_DB_MAX_CONNS` | 2 | Banking database connections |
+| `MM_MAX_INFLIGHT` | 64 | Public business RPC limit and accepted financial operation limit |
+| `MM_BANK_MAX_INFLIGHT` | 16 | Banking RPC limit |
+| `MM_METADATA_CACHE_ENTRIES` | 10000 | Maximum routing entries; zero disables |
+| `MM_BANKING_ADDRESS` | `banking:6768` | Private banking endpoint |
+| `TIGERBEETLE_ADDRESS` | `warchest-tigerbeetle:3000` | Ledger endpoint |
+| `MM_PORT` | 6767 | Public listener |
+| `MM_DIAGNOSTICS_ADDRESS` | `127.0.0.1:9090` (Money), `127.0.0.1:9091` (banking) | Private HTTP JSON diagnostics inside each container |
+
+`MM_PG_MAX_CONNS` is an older alias when `MM_DB_MAX_CONNS` is absent. A DSN `pool_max_conns` parameter takes precedence for pools using that DSN. There is one additional coordinator connection: the default application budget is **9 connections**, plus transient migration/test/admin connections. `MM_LEDGER_MODE` and `MM_BATCH_*` are planned experiment names, not implemented switches. There is no application microbatcher yet; one shared native client is the baseline.
+
+Diagnostics expose RPC/status counts, latency buckets, pool waits, Go heap/goroutines, cache statistics, ledger attempt timing, and pending-operation age. They contain no bank payloads. Benchmarks provide exact sample percentiles. Go heap excludes native client memory; measure container memory too. No memory limit or CPU tuning is claimed optimal for the Azure host.
+
+## Verify and measure
+
+```bash
+# Local Go tests; CGO/native-client prerequisites are required.
+cd money-module
+go test ./...
+go test -race ./...
+go vet ./...
+cd ..
+
+# Build pinned protobuf/test tools and regenerate bindings.
+./vm/generate-protos.sh
+
+# Against an already bootstrapped test stack; creates synthetic data.
+COMPOSE_PROJECT_NAME=stormnight-verify ./vm/test-integration.sh
+
+# Stops/recreates the entire test stack, preserving volumes.
+COMPOSE_PROJECT_NAME=stormnight-verify ./vm/test-persistence.sh
+
+COMPOSE_PROJECT_NAME=stormnight-verify ./vm/benchmark.sh -mode payment -workers 16 -wallets 32 -societies 4 -warmup 5s -duration 30s
+```
+
+Benchmark modes: `metadata`, `payment` (root funding), `bridge`, `bank` (audited reads), `history`, and `mixed` (metadata/payment/bridge/bank). Use `-wallets 1 -societies 1` for contention and `-history-seed 8200` for larger history. Setup and warm-up are excluded from samples; elapsed time includes draining calls. Output includes successful throughput, successful p50/p95/p99, all gRPC status counts, and protobuf response bytes. The generator creates durable synthetic data and does not erase it. It is closed-loop; add arrival-rate-controlled overload tests before making saturation claims. Run the generator on a separate host for target-VM measurements.
+
+The persistence test simulates both an operation prepared but not submitted and an operation executed by TigerBeetle whose PostgreSQL outcome is missing. It verifies original IDs, balances, history, and bank decryption after recreation. Full process-kill tests at every state boundary and long dependency-outage tests remain additional release exercises.
+
+Databases run on the application VM. Deploy on the assigned Australian-region host; local Docker tests do not verify Azure region, attached disk performance, or the 2-vCPU/4-GB budget. See `progress.md` for evidence and the order of future optimisations.

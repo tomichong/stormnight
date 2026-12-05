@@ -1,5 +1,7 @@
 # Database Development at Warchest
 
+> **Stormnight active implementation:** bootstrap runs the embedded migration in `migrate.go` through `cmd/migrate`. The checksum-tracked `00004_stormnight.sql` is a standalone adoption baseline; it is not applied after the conflicting starter Goose migrations. New application queries use parameterised pgx in `internal/store`, `internal/app`, and `internal/banking`. The instructions below describe retained starter packages only. Do not run them against the new deployment. See [the application README](../../README.md) and [progress.md](../../../progress.md#18-progress-and-partner-handoff). Future schema changes need a forward migration and an extension to the embedded runner; do not edit an applied baseline.
+
 When adding a new database table or domain to the system, follow these steps to ensure clean integration with our `sqlc`, `goose`, and `pgx` pipeline. All work should be done from within the `backend/db/` directory.
 
 ## 1. Create a Migration (`goose`)
