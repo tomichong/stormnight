@@ -25,3 +25,6 @@ You may modify ANY code you have access:
 You must persist your data
 App must still be dockerised by the command
 Note the code will be run as is
+
+
+hi tomi
