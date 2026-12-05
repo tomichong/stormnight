@@ -165,7 +165,7 @@ func TestContract(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if bank.Bsb != "062000" || bank.MaskedAccountNumber != "****3456" {
+	if bank.Bsb != "062-000" || bank.MaskedAccountNumber != "****3456" {
 		t.Fatal("mask/normalisation")
 	}
 	_, err = c.CreateBankDetails(ctx, &pb.CreateBankDetailsRequest{AccountId: a.Id, Bsb: "062000", AccountNumber: "123456", AccountHolderName: "x"})

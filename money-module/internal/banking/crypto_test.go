@@ -45,7 +45,7 @@ func TestAuthenticatedBankPayload(t *testing.T) {
 		t.Fatal("short nonce accepted")
 	}
 	v := View(id, out)
-	if v.MaskedAccountNumber != "****3456" || v.BSB != "062000" || v.Holder != "Example Holder" {
+	if v.MaskedAccountNumber != "****3456" || v.BSB != "062-000" || v.Holder != "Example Holder" {
 		t.Fatal("incorrect bank response")
 	}
 }

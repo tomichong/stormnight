@@ -73,6 +73,16 @@ func (c *Crypto) Open(id domain.ID, keyID string, nonce, ciphertext []byte) (dom
 	}
 	return value, nil
 }
+
+// View builds the masked response. BSBs are stored as six digits and returned in
+// the conventional "062-000" form.
 func View(id domain.ID, in domain.BankInput) domain.BankView {
-	return domain.BankView{AccountID: id, BSB: in.BSB, MaskedAccountNumber: "****" + in.AccountNumber[len(in.AccountNumber)-4:], Holder: in.Holder}
+	return domain.BankView{AccountID: id, BSB: formatBSB(in.BSB), MaskedAccountNumber: "****" + in.AccountNumber[len(in.AccountNumber)-4:], Holder: in.Holder}
+}
+
+func formatBSB(digits string) string {
+	if len(digits) != 6 {
+		return digits
+	}
+	return digits[:3] + "-" + digits[3:]
 }
