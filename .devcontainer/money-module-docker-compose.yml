@@ -23,7 +23,26 @@ services:
     environment:
       POSTGRES_USER: postgres
       POSTGRES_DB: money_module
-    command: [postgres, -c, shared_buffers=128MB, -c, work_mem=4MB]
+    command:
+      - postgres
+      - -c
+      - shared_buffers=256MB
+      - -c
+      - work_mem=4MB
+      # Let concurrent commits share one WAL flush; durability is unchanged.
+      - -c
+      - commit_delay=500
+      - -c
+      - commit_siblings=5
+      # Spread checkpoint writes so they do not compete with TigerBeetle for the disk.
+      - -c
+      - max_wal_size=1GB
+      - -c
+      - checkpoint_timeout=15min
+      - -c
+      - checkpoint_completion_target=0.9
+    mem_limit: 768m
+    stop_grace_period: 30s
     networks: [devsoc-network]
     volumes: [postgres_mm_data:/var/lib/postgresql]
     logging: *logging
@@ -42,6 +61,10 @@ services:
     security_opt: [seccomp:unconfined]
     logging: *logging
     restart: on-failure
+    # TigerBeetle is the largest process (~1.4 GiB) and the VM has no swap: make
+    # it the kernel's last choice under memory pressure. No mem_limit, because it
+    # allocates up front and a limit risks killing it at startup.
+    oom_score_adj: -500
 
   migrate:
     <<: *app
@@ -54,6 +77,9 @@ services:
     <<: *app
     command: [/app/bin/banking]
     env_file: banking.runtime.env
+    environment:
+      GOMEMLIMIT: 256MiB
+    mem_limit: 384m
     depends_on:
       warchest-postgres-mm:
         condition: service_healthy
@@ -72,6 +98,9 @@ services:
       TIGERBEETLE_ADDRESS: warchest-tigerbeetle:3000
       MM_BANKING_ADDRESS: banking:6768
       MM_PORT: "6767"
+      GOMEMLIMIT: 512MiB
+      GOGC: "200"
+    mem_limit: 768m
     ports: ["6767:6767"]
     depends_on:
       warchest-postgres-mm:
