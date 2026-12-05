@@ -14,6 +14,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	_ "net/http/pprof" // registers on http.DefaultServeMux, served only when MM_PPROF_ADDR is set
 	"net/url"
 	"os"
 	"os/signal"
@@ -161,6 +162,15 @@ func Serve(s *grpc.Server, m *Metrics, address, diagnostics string, cleanup func
 		go func() {
 			if err := metricsServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 				log.Print("diagnostics listener failed")
+			}
+		}()
+	}
+	// Profiling is off unless MM_PPROF_ADDR is set (e.g. 127.0.0.1:6060); never publish that port.
+	if addr := os.Getenv("MM_PPROF_ADDR"); addr != "" {
+		go func() {
+			pprofServer := &http.Server{Addr: addr, Handler: http.DefaultServeMux, ReadHeaderTimeout: 5 * time.Second}
+			if err := pprofServer.ListenAndServe(); err != nil {
+				log.Print("pprof listener failed")
 			}
 		}()
 	}
